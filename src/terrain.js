@@ -1,124 +1,158 @@
 import * as THREE from 'three';
-import { fbm, ridged, smoothstep, gridGeo, GB, Batch } from './util.js';
-import { OUTER, PIT1_RECT, VOID, ROADS, rectDist } from './layout.js';
-
-const PITX = { x0: PIT1_RECT.x0 - 60, x1: PIT1_RECT.x1 + 60, z0: PIT1_RECT.z0 - 60, z1: PIT1_RECT.z1 + 60 };
+import { fbm, ridged, smoothstep, clamp } from './util.js';
+import { OUTER, INNER, PIT1_RECT, CHPIT_RECT, VOID, ROADS, KEEPOUT, PART_Z, rectDist } from './layout.js';
+import { mat, inject, NOISE, G } from './core.js';
+import { canvasTex } from './textures.js';
 
 // 骊山在南，渭河在北，陵园坐落在山前洪积扇上
+const PITX = { x0: PIT1_RECT.x0 - 60, x1: PIT1_RECT.x1 + 60, z0: PIT1_RECT.z0 - 60, z1: PIT1_RECT.z1 + 60 };
+const LINK = { x0: 400, x1: 1600, z0: -30, z1: 30 };
 export function terrainH(x, z) {
-  const flat = smoothstep(80, 700, Math.min(rectDist(x, z, OUTER), rectDist(x, z, PITX)));
-  let h = flat * (fbm(x / 900, z / 900, 4) * 10 + fbm(x / 180, z / 180, 3) * 2.5 - 2);
-  const zs = z + (fbm(x / 2500, z / 2500, 3) - 0.5) * 1800;
-  const tf = smoothstep(900, 3200, zs);
-  h += tf * tf * 120 * flat;
-  const tm = smoothstep(2300, 6500, zs);
-  h += Math.pow(tm, 1.15) * (180 + 700 * ridged(x / 2600, z / 2600, 5)) * (0.75 + 0.5 * fbm(x / 5000 + 3, z / 5000, 2));
+  const flat = smoothstep(80, 700, Math.min(rectDist(x, z, OUTER), rectDist(x, z, PITX), rectDist(x, z, LINK)));
+  let h = flat * (fbm(x / 900, z / 900, 4) * 14 + fbm(x / 180, z / 180, 3) * 2.5 - 3);
+  const zs = z + (fbm(x / 2500, z / 2500, 3) - 0.5) * 1900;
+  const tf = smoothstep(900, 3000, zs);
+  h += tf * tf * 130 * flat;
+  const tm = smoothstep(2000, 6000, zs);
+  if (tm > 0) {
+    // 域扭曲的山脊：主脊 + 支脊 + 冲沟
+    const wx = x + (fbm(x / 1400 + 5, z / 1400, 3) - 0.5) * 1500, wz = z + (fbm(x / 1400, z / 1400 + 9, 3) - 0.5) * 1500;
+    const r1 = ridged(wx / 3100, wz / 2700, 4), r2 = ridged(wx / 820 + 3, wz / 980, 4), r3 = ridged(x / 210, z / 240, 3);
+    h += Math.pow(tm, 1.1) * (150 + 760 * Math.pow(r1, 1.25) + 250 * r2 * (0.35 + r1) + 46 * r3 * r2) * (0.8 + 0.45 * fbm(x / 5000 + 3, z / 5000, 2));
+  }
   h -= smoothstep(-1800, -5000, z) * 14 * flat;
   const zr = -4300 + 500 * Math.sin(x / 2300) + 260 * Math.sin(x / 900 + 1.3);
   h -= 14 * (1 - smoothstep(120, 330, Math.abs(z - zr)));
-  const dp = Math.hypot((x - 420) / 420, (z + 2250) / 170);
+  const dp = Math.hypot((x - 420) / 420, (z + 2250) / 170) + (fbm(x / 160, z / 160, 3) - 0.5) * 0.35;
   h -= 7 * (1 - smoothstep(0.7, 1.0, dp));
   return h;
 }
 
-// 所有地表材质共享的挖洞参数（一号坑常开；地宫剖视时再开第二个）
-export const groundShared = {
-  uHole1: { value: new THREE.Vector4(PIT1_RECT.x0, PIT1_RECT.z0, PIT1_RECT.x1, PIT1_RECT.z1) },
-  uHole2: { value: new THREE.Vector4(VOID.x0, VOID.z0, VOID.x1, VOID.z1) },
-  uHole2On: { value: 0 },
-  uPark: { value: new THREE.Vector4(OUTER.x0, OUTER.z0, OUTER.x1, OUTER.z1) },
-};
+export const holes = { value: [PIT1_RECT, CHPIT_RECT, VOID].map((r) => new THREE.Vector4(r.x0, r.z0, r.x1, r.z1)) };
+const parkU = { value: new THREE.Vector4(OUTER.x0, OUTER.z0, OUTER.x1, OUTER.z1) };
+
+// 地表遮罩：R = 踩实裸土，G = 道路，B = 高度（供草丛落地）
+const MR = { x0: -640, z0: -1520, x1: 1880, z1: 980 };
+let maskTex = null, heightTex = null;
+function buildMask() {
+  const S = 2048, kx = S / (MR.x1 - MR.x0), kz = S / (MR.z1 - MR.z0);
+  maskTex = canvasTex(S, S, (c) => {
+    c.fillStyle = '#000'; c.fillRect(0, 0, S, S);
+    const R = (x0, z0, x1, z1, col, blur = 3, m = 0) => { c.filter = `blur(${blur}px)`; c.fillStyle = col; c.fillRect((x0 - m - MR.x0) * kx, (z0 - m - MR.z0) * kz, (x1 - x0 + 2 * m) * kx, (z1 - z0 + 2 * m) * kz); };
+    c.globalCompositeOperation = 'lighter';
+    for (const k of KEEPOUT) R(k.x0, k.z0, k.x1, k.z1, 'rgb(150,0,0)', 7, -3);
+    for (const W of [OUTER, INNER]) for (const [a, b, e, f] of [[W.x0, W.z0, W.x1, W.z0], [W.x0, W.z1, W.x1, W.z1], [W.x0, W.z0, W.x0, W.z1], [W.x1, W.z0, W.x1, W.z1]]) R(a, b, e, f, 'rgb(170,0,0)', 5, 8);
+    R(INNER.x0, PART_Z, INNER.x1, PART_Z, 'rgb(150,0,0)', 4, 6);
+    R(PIT1_RECT.x0, PIT1_RECT.z0, PIT1_RECT.x1, PIT1_RECT.z1, 'rgb(230,0,0)', 8, 12); R(CHPIT_RECT.x0, CHPIT_RECT.z0, CHPIT_RECT.x1, CHPIT_RECT.z1, 'rgb(230,0,0)', 4, 5);
+    for (const [gx, gz] of [[0, OUTER.z1], [0, OUTER.z0], [OUTER.x1, 0], [OUTER.x0, 0], [0, INNER.z1], [INNER.x1, 0], [INNER.x0, 0], [385, 0], [-385, 0]]) R(gx - 26, gz - 26, gx + 26, gz + 26, 'rgb(150,0,0)', 9);
+    for (const r of ROADS) R(...r, 'rgb(200,255,0)', 1.6, -0.5);
+    c.filter = 'none';
+  }, false);
+  maskTex.flipY = false; maskTex.needsUpdate = true;
+  const N = 256, d = new Uint16Array(N * N);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) d[j * N + i] = THREE.DataUtils.toHalfFloat(terrainH(MR.x0 + (i + 0.5) / N * (MR.x1 - MR.x0), MR.z0 + (j + 0.5) / N * (MR.z1 - MR.z0)));
+  heightTex = new THREE.DataTexture(d, N, N, THREE.RedFormat, THREE.HalfFloatType);
+  heightTex.magFilter = heightTex.minFilter = THREE.LinearFilter; heightTex.needsUpdate = true;
+}
+export function groundUniforms() {
+  if (!maskTex) buildMask();
+  return { tMask: { value: maskTex }, tHgt: { value: heightTex }, uMR: { value: new THREE.Vector4(MR.x0, MR.z0, MR.x1 - MR.x0, MR.z1 - MR.z0) }, uHoles: holes, uPark: parkU };
+}
+export const GROUND_GLSL = /* glsl */`
+uniform sampler2D tMask,tHgt; uniform vec4 uMR,uPark; uniform vec4 uHoles[3]; uniform float uCut;
+bool inR(vec2 p, vec4 r){ return p.x>r.x && p.x<r.z && p.y>r.y && p.y<r.w; }
+vec2 maskAt(vec2 p){ vec2 u=(p+vec2(vn(p*.21),vn(p*.21+7.))*2.6-1.3-uMR.xy)/uMR.zw; if(u.x<0.||u.y<0.||u.x>1.||u.y>1.) return vec2(0.); return texture2D(tMask,u).rg; }
+// 返回：x 裸土权重  y 枯黄度  z 道路
+vec3 groundW(vec2 p){ vec2 m=maskAt(p); float a=fbm2(p*.018+3.), b=fbm2(p*.11+19.); float bare=smoothstep(.55,.95,a*.45+b*.62)*.62; bare=max(bare,smoothstep(.25,.7,m.r+(b-.5)*.55)); bare=max(bare,smoothstep(.3,.6,m.g)); float dry=smoothstep(.36,.66,fbm2(p*.006+41.)*.6+b*.4); return vec3(bare,dry,m.g); }
+`;
 
 // mode 0 = 大地形；1 = 封土 / 坟丘
-export function groundMaterial(M, mode = 0, green = 0) {
-  const nm = M.tex.grain.normalMap.clone();
-  nm.repeat.set(1, 1); nm.needsUpdate = true;
-  const mat = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, normalMap: nm, normalScale: new THREE.Vector2(0.28, 0.28) });
-  mat.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, groundShared, { uMode: { value: mode }, uGreen: { value: green } });
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWN;')
-      .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\nvWN = normalize(mat3(modelMatrix) * objectNormal);')
-      .replace('#include <project_vertex>', `#include <project_vertex>
+export function groundMaterial(TX, mode = 0) {
+  const m = mat({ roughness: 1 }, (sh) => {
+    sh.vertexShader = inject(sh.vertexShader, {
+      '#include <common>': '#include <common>\nvarying vec3 vWP; varying vec3 vWN;',
+      '#include <project_vertex>': `#include <project_vertex>
+        { mat4 mm=modelMatrix;
         #ifdef USE_INSTANCING
-          vWPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
-        #else
-          vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-        #endif`);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>
-        varying vec3 vWPos; varying vec3 vWN;
-        uniform vec4 uHole1; uniform vec4 uHole2; uniform vec4 uPark;
-        uniform float uHole2On; uniform float uMode; uniform float uGreen;
-        float gh(vec2 p){ vec3 q=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973)); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
-        float gn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
-          return mix(mix(gh(i),gh(i+vec2(1,0)),f.x),mix(gh(i+vec2(0,1)),gh(i+vec2(1,1)),f.x),f.y); }
-        float gfbm(vec2 p){ float s=0.,a=.5; for(int i=0;i<5;i++){ s+=a*gn(p); p=p*2.03+vec2(11.7,5.3); a*=.5; } return s; }
-        bool inR(vec2 p, vec4 r){ return p.x>r.x && p.x<r.z && p.y>r.y && p.y<r.w; }
-        vec3 groundColor(vec3 p, vec3 n){
-          float n1=gfbm(p.xz*0.0035), n2=gfbm(p.xz*0.021+31.), n3=gfbm(p.xz*0.19+7.), n4=gn(p.xz*1.7);
-          vec3 soil=mix(vec3(0.30,0.225,0.135),vec3(0.43,0.34,0.215),n2);
-          vec3 dry=mix(vec3(0.30,0.27,0.13),vec3(0.41,0.36,0.19),n3);
-          vec3 green=mix(vec3(0.085,0.13,0.04),vec3(0.19,0.24,0.08),n3);
-          float g=smoothstep(0.38,0.62,n1*0.55+n2*0.45+uGreen);
-          vec3 c=mix(dry,green,g);
-          c=mix(c,soil,smoothstep(0.5,0.72,n3*0.6+n2*0.4)*0.55);
-          c*=0.82+0.36*n4;
-          c*=0.86+0.28*gn(p.xz*7.3+3.)*gn(p.xz*23.1);
-          c=mix(c,soil*0.9,smoothstep(0.62,0.8,gn(p.xz*0.9+41.))*0.35);
-          float slope=1.-n.y;
-          if(uMode<0.5){
-            float inPark=inR(p.xz,uPark)?1.:0.;
-            c=mix(c,mix(soil,dry,0.45)*1.05,inPark*0.5);
-            float plain=(1.-inPark)*(1.-smoothstep(25.,70.,p.y));
-            vec2 q=mat2(0.96,-0.28,0.28,0.96)*p.xz; vec2 cs=vec2(150.,90.);
-            vec2 cell=floor(q/cs); float hc=gh(cell), hc2=gh(cell+19.7);
-            vec3 fc=hc<0.35?vec3(0.38,0.32,0.14):(hc<0.7?vec3(0.15,0.21,0.06):vec3(0.30,0.23,0.14));
-            vec2 e=abs(fract(q/cs)-0.5); float border=smoothstep(0.46,0.5,max(e.x,e.y));
-            fc=mix(fc*(0.75+0.5*n3),dry*0.8,border);
-            c=mix(c,fc,plain*0.33*step(0.45,hc2));
-            float mt=smoothstep(60.,220.,p.y);
-            vec3 forest=mix(vec3(0.055,0.09,0.04),vec3(0.12,0.16,0.065),n3);
-            vec3 rock=mix(vec3(0.33,0.285,0.225),vec3(0.45,0.40,0.33),n2);
-            c=mix(c,forest,mt*0.85);
-            c=mix(c,rock,smoothstep(0.28,0.5,slope)*mt+smoothstep(0.22,0.4,slope)*(1.-mt)*0.7);
-          } else {
-            c=mix(c,soil*1.1,smoothstep(0.1,0.3,slope)*0.45);
-          }
-          return c;
-        }`)
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        if(uMode<0.5 && (inR(vWPos.xz,uHole1) || (uHole2On>0.5 && inR(vWPos.xz,uHole2)))) discard;
-        diffuseColor.rgb = groundColor(vWPos, normalize(vWN));`);
-  };
-  return mat;
+          mm=modelMatrix*instanceMatrix;
+        #endif
+        vWP=(mm*vec4(transformed,1.)).xyz; vWN=normalize(mat3(transpose(inverse(mm)))*objectNormal); }`,
+    });
+    sh.fragmentShader = inject(sh.fragmentShader, {
+      '#include <common>': `#include <common>
+        varying vec3 vWP,vWN; uniform sampler2D gA,gN,eA,eN,rA,rN; ${NOISE} ${GROUND_GLSL}
+        vec3 gNm; float gAO, gR;
+        vec4 tap(sampler2D t, vec2 u, float k){ return mix(texture2D(t,u),texture2D(t,mat2(.8,-.6,.6,.8)*u*.27+.37),k); }`,
+      '#include <map_fragment>': `
+        vec2 p=vWP.xz; float dist=length(vViewPosition);
+        if(${mode === 0 ? 'inR(p,uHoles[0])||inR(p,uHoles[1])||(uCut>.5&&inR(p,uHoles[2]))' : 'false'}) discard;
+        vec3 N=normalize(vWN); float slope=1.-N.y; vec3 w=groundW(p); float park=${mode === 0 ? '(inR(p,uPark)?1.:0.)' : '1.'};
+        float k=.35+.3*smoothstep(20.,120.,dist); vec4 ga=tap(gA,p*.25,k), ea=tap(eA,p*.2,k); vec3 gn=tap(gN,p*.25,k).xyz*2.-1., en=tap(eN,p*.2,k).xyz*2.-1.;
+        float mac=fbm2(p*.0042), mid=fbm2(p*.037+5.);
+        vec3 grs=ga.rgb*mix(vec3(1.0,1.1,.72),vec3(1.62,1.36,.95),w.y)*(.72+.56*mid)*(.8+.4*mac);
+        vec3 soil=ea.rgb*mix(vec3(1.05,1.,.92),vec3(.86,.8,.72),mid);
+        float ruts=0.; if(w.z>.1){ ruts=vn(p*vec2(.35,.35))*.0; soil*=1.06; }
+        float b=smoothstep(.2,.8,w.x+(ea.a-ga.a)*.5); vec3 c=mix(grs,soil,b); gNm=mix(gn,en,b); gAO=mix(.62+.5*ga.a,.8+.25*ea.a,b); gR=.96;
+        ${mode === 0 ? `
+        // 陵外田畴：条田、垄沟
+        float plain=(1.-park)*(1.-smoothstep(25.,75.,vWP.y))*(1.-smoothstep(.05,.12,slope)); 
+        { vec2 od=max(max(uPark.xy-p,p-uPark.zw),0.),mk=maskAt(p); plain*=smoothstep(28.,60.,length(od))*(1.-smoothstep(.04,.3,max(mk.r,mk.g))); }   // 城墙与道路两侧留出空地
+        if(plain>.01){ vec2 q=mat2(.97,-.24,.24,.97)*p; q+=vec2(vn(q*.006),vn(q*.006+9.))*70.; vec2 cs=vec2(168.,92.); vec2 cell=floor(q/cs),fq=fract(q/cs)*cs; float hc=h21(cell),h2=h21(cell+19.7),far=smoothstep(.40,.46,fbm2(p*.0011+2.));
+          float bd=min(min(fq.x,cs.x-fq.x),min(fq.y,cs.y-fq.y)); float row=sin((h2>.5?fq.x:fq.y)*2.1)*.5+.5; row=mix(row,.5,smoothstep(120.,420.,dist));
+          vec3 crop=hc<.3?vec3(.36,.275,.105):(hc<.62?vec3(.115,.15,.045):(hc<.8?vec3(.2,.2,.07):vec3(.27,.195,.115))); crop*=(.62+.5*row)*(.8+.45*mid)*(.85+.3*ga.a);
+          c=mix(c,mix(grs*.8,crop,smoothstep(1.2,2.6,bd)),plain*far*.86); }
+        // 山林与岩坡
+        float mt=smoothstep(55.,190.,vWP.y); float rk=smoothstep(.24,.44,slope+(mid-.5)*.22)*max(mt,.0)+smoothstep(.2,.36,slope)*(1.-mt)*.8;
+        vec4 ra=tap(rA,vec2(p.x+p.y*.6,vWP.y*1.2+p.y*.3)*.06,.5); vec3 rn=tap(rN,vec2(p.x+p.y*.6,vWP.y*1.2+p.y*.3)*.06,.5).xyz*2.-1.;
+        vec3 wood=mix(vec3(.034,.058,.02),vec3(.095,.12,.042),fbm2(p*.03))*(.75+.5*fbm2(p*.0032+8.));
+        c=mix(c,wood,mt*.9*(1.-b*.3)); c=mix(c,ra.rgb*vec3(.95,.86,.72)*.8,rk); gNm=mix(gNm,rn,rk); gAO=mix(gAO,ra.a*.5+.5,rk);
+        // 水边湿土
+        c*=mix(.5,1.,smoothstep(-19.5,-15.,vWP.y)+step(-12.,vWP.y)*0.);` : `
+        // 封土坡面：冲沟露土
+        float gul=smoothstep(.12,.3,slope)*smoothstep(.45,.7,fbm2(p*.07+vWP.y*.05)); c=mix(c,soil*1.05,gul*.75); gNm=mix(gNm,en,gul*.75);`}
+        diffuseColor.rgb=c;`,
+      '#include <roughnessmap_fragment>': 'float roughnessFactor=gR;',
+      '#include <normal_fragment_maps>': `{ vec3 T=normalize(vec3(1.,0.,0.)-N*N.x),B=cross(N,T); float f=mix(1.,.35,smoothstep(60.,500.,dist)); vec3 nn=normalize(T*gNm.x*f-B*gNm.y*f*-1.+N*max(gNm.z,.2)); normal=normalize((viewMatrix*vec4(nn,0.)).xyz); }`,
+      '#include <aomap_fragment>': 'reflectedLight.indirectDiffuse*=gAO; reflectedLight.indirectSpecular*=gAO*.4;',
+    });
+  }, 'ground' + mode);
+  m.userData.uniforms = { ...groundUniforms(), gA: { value: TX.grass.map }, gN: { value: TX.grass.normalMap }, eA: { value: TX.earth.map }, eN: { value: TX.earth.normalMap }, rA: { value: TX.rock.map }, rN: { value: TX.rock.normalMap } };
+  return m;
+}
+
+function gridNU(xs, zs) {
+  const nx = xs.length, nz = zs.length, pos = new Float32Array(nx * nz * 3);
+  let k = 0;
+  for (const x of xs) for (const z of zs) { pos[k++] = x; pos[k++] = terrainH(x, z); pos[k++] = z; }
+  const idx = new Uint32Array((nx - 1) * (nz - 1) * 6); let q = 0;
+  for (let i = 0; i < nx - 1; i++) for (let j = 0; j < nz - 1; j++) { const a = i * nz + j, b = a + 1, c = a + nz, d = c + 1; idx[q++] = a; idx[q++] = b; idx[q++] = c; idx[q++] = c; idx[q++] = b; idx[q++] = d; }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setIndex(new THREE.BufferAttribute(idx, 1)); g.computeVertexNormals();
+  return g;
 }
 
 export function buildTerrain(scene, M) {
-  const geo = gridGeo(-8000, 8000, 448, -7000, 9000, 448, terrainH, 5);
-  const terrain = new THREE.Mesh(geo, groundMaterial(M, 0));
-  terrain.receiveShadow = true;
+  const xs = [], zs = [];
+  for (let x = -9000; x <= 9000; x += Math.abs(x) < 5200 ? 26 : 60) xs.push(x);
+  for (let z = -7500; z <= 9500;) { zs.push(z); z += z < -4900 ? 120 : z < -3700 ? 34 : z < 1300 ? 45 : z < 6600 ? 21 : 60; }
+  const terrain = new THREE.Mesh(gridNU(xs, zs), groundMaterial(M.TX, 0));
+  terrain.receiveShadow = true; terrain.castShadow = false;
   scene.add(terrain);
 
-  // 远处闭合地平线
-  const far = new THREE.Mesh(new THREE.CircleGeometry(60000, 48).rotateX(-Math.PI / 2),
-    new THREE.MeshStandardMaterial({ color: 0x5b5136, roughness: 1 }));
-  far.position.y = -40;
-  scene.add(far);
+  const far = new THREE.Mesh(new THREE.RingGeometry(6500, 90000, 64, 1).rotateX(-Math.PI / 2), mat({ color: 0x5d5a38, roughness: 1 }));
+  far.position.y = -22; scene.add(far);
 
   // 渭河与鱼池
-  const river = new THREE.Mesh(new THREE.PlaneGeometry(16000, 2600).rotateX(-Math.PI / 2), M.water);
-  river.position.set(0, -19, -4300);
-  scene.add(river);
-  const pond = new THREE.Mesh(new THREE.CircleGeometry(1, 40).rotateX(-Math.PI / 2), M.water);
-  pond.scale.set(420, 1, 170); pond.position.set(420, -0.9, -2250);
-  scene.add(pond);
-
-  // 道路
-  const b = new Batch();
-  for (const [x0, z0, x1, z1] of ROADS) {
-    b.add(M.road, new GB(5).face([[x0, 0.1, z1], [x1, 0.1, z1], [x1, 0.1, z0], [x0, 0.1, z0]]).build());
-  }
-  b.build(scene, { cast: false });
-  return { terrain };
+  const wm = mat({ color: 0x26382c, roughness: 0.16, metalness: 0, envMapIntensity: 0.5 }, (sh) => {
+    sh.vertexShader = inject(sh.vertexShader, { '#include <common>': '#include <common>\nvarying vec3 vWP;', '#include <project_vertex>': '#include <project_vertex>\nvWP=(modelMatrix*vec4(transformed,1.)).xyz;' });
+    sh.fragmentShader = inject(sh.fragmentShader, {
+      '#include <common>': `#include <common>\nvarying vec3 vWP; uniform float uTime; ${NOISE}
+        float wv(vec2 p){ return vn(p*.09+vec2(uTime*.12,0.))*1.6+vn(p*.31-vec2(uTime*.2,uTime*.1))*.6+vn(p*1.1+uTime*.4)*.16; }`,
+      '#include <normal_fragment_maps>': '{ float e=.6,d=length(vViewPosition); float a=wv(vWP.xz); vec3 n=normalize(vec3(a-wv(vWP.xz+vec2(e,0.)),e*mix(5.,40.,smoothstep(200.,3000.,d)),a-wv(vWP.xz+vec2(0.,e)))); normal=normalize((viewMatrix*vec4(n,0.)).xyz); }',
+    });
+  }, 'water');
+  const river = new THREE.Mesh(new THREE.PlaneGeometry(18000, 2600).rotateX(-Math.PI / 2), wm); river.position.set(0, -18.6, -4300);
+  const pond = new THREE.Mesh(new THREE.PlaneGeometry(1100, 480).rotateX(-Math.PI / 2), wm); pond.position.set(420, -1.6, -2250);
+  scene.add(river, pond);
+  return { terrain, clamp, G };
 }
